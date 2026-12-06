@@ -26,7 +26,7 @@ import TempMenuSheet, { type TempSetting } from '@/components/TempMenuSheet'
 // but there is nothing to choose — matching "if one version only exists it
 // will only show that".
 
-interface Variant {
+export interface Variant {
   id: string
   name: { he?: string; en?: string; ar?: string }
   excluded_uids: string[]
@@ -99,7 +99,15 @@ const T = {
   applyFailed: 'ההצגה ללקוחות נכשלה',
 }
 
-export default function MenuVersionBar() {
+/** What the bar knows, handed up so the item editor can say which items the
+ *  version customers are seeing hides. */
+export interface VersionState { variants: Variant[]; activeId: string | null }
+
+export default function MenuVersionBar({ onState, reloadKey = 0 }: {
+  onState?: (s: VersionState) => void
+  /** Bumped by the editor after it changes a version itself. */
+  reloadKey?: number
+} = {}) {
   const [variants, setVariants] = useState<Variant[] | null>(null)
   // The server truth: which version customers are shown right now.
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -144,7 +152,13 @@ export default function MenuVersionBar() {
     }
   }, [])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => { load() }, [load, reloadKey])
+
+  // Report every change, optimistic switches included, so the editor's
+  // "hidden in this version" marks never lag behind the chip the owner tapped.
+  useEffect(() => {
+    if (variants) onState?.({ variants, activeId })
+  }, [variants, activeId, onState])
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 30_000)

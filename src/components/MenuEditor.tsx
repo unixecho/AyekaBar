@@ -4,11 +4,11 @@ import { useCallback, useEffect, useState, type CSSProperties } from 'react'
 import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
 import { MENU_SLUG, loc, type MenuCategory, type MenuItem, type MenuOptionGroup, type Localized } from '@/lib/menu/types'
-import { mintUid } from '@/lib/menu/variants'
+import { mintUid, resolveVariant, type MenuVariant } from '@/lib/menu/variants'
 import { entryName, firstText, type ArchiveEntry } from '@/lib/menu/archive'
 import ConfirmSheet, { type ConfirmRequest } from '@/components/ConfirmSheet'
 import ModalPortal from '@/components/ModalPortal'
-import MenuVersionBar from '@/components/MenuVersionBar'
+import MenuVersionBar, { type VersionState } from '@/components/MenuVersionBar'
 import HappyHourCard from '@/components/HappyHourCard'
 import MenuCartCard from '@/components/MenuCartCard'
 import Switch from '@/components/Switch'
@@ -65,6 +65,16 @@ const T = {
   // app — found 2026-09-04.
   expand: 'הרחבה', collapse: 'כיווץ', moveUp: 'הזזה למעלה', moveDown: 'הזזה למטה',
   mustTry: 'חובה לטעום', badgeNew: 'חדש', sold: 'אזל',
+  // 2026-12-06: an item hidden by the version customers are seeing looked
+  // exactly like every other item here, so a published dish could be missing
+  // from /menu with nothing in the editor saying why.
+  hiddenChip: 'מוסתר',
+  hiddenIn: (v: string) => `הפריט מוסתר בגרסה “${v}” שמוצגת ללקוחות כרגע, ולכן הוא לא מופיע בתפריט.`,
+  unhide: 'הצגה בגרסה הזו',
+  unhiding: 'מציג…',
+  unhideFailed: 'ההצגה נכשלה',
+  unhidden: (n: string) => `“${n}” מוצג עכשיו בתפריט`,
+  catHidden: (n: number) => `${n} מוסתרים`,
   // Out-of-stock overview (2026-08-20) — "put all the items marked out of
   // stock in the same category for the managers to return it to the menu
   // quickly... and to easily see which items are out of stock."
@@ -138,6 +148,11 @@ export default function MenuEditor() {
   // One 86 action at a time: each one saves the draft first and then swaps the
   // editor's copy for the server's, so two overlapping would race on that swap.
   const [busy86, setBusy86] = useState(false)
+  // Versions, as the version bar last reported them, and a key to make the
+  // bar re-read after this screen changes a version itself.
+  const [versions, setVersions] = useState<VersionState | null>(null)
+  const [versionsKey, setVersionsKey] = useState(0)
+  const [unhiding, setUnhiding] = useState<string | null>(null)
 
   const loadEntries = useCallback(async () => {
     try {
@@ -344,6 +359,35 @@ export default function MenuEditor() {
   // needs to file it back correctly, the opposite of "return it to the
   // menu quickly"). Flattened across every category, in menu order, so
   // the list reads the same way the menu itself does.
+  // The version customers are seeing right now — resolved the same way /menu
+  // resolves it, so an open schedule wins over the manually chosen one.
+  const liveVersion = versions ? resolveVariant(versions.variants.map((v): MenuVariant => ({
+    id: v.id, name: v.name ?? {}, excludedUids: v.excluded_uids ?? [], isDefault: !!v.is_default,
+    sortOrder: v.sort_order, scheduleEnabled: !!v.schedule_enabled, scheduleDays: v.schedule_days ?? [],
+    scheduleStart: v.schedule_start, scheduleEnd: v.schedule_end,
+    isActive: v.id === versions.activeId, activeUntil: v.active_until,
+  }))) : null
+  const hiddenLive = new Set(liveVersion?.excludedUids ?? [])
+  const liveName = liveVersion ? loc(liveVersion.name, 'he') : ''
+
+  async function unhide(uid: string, name: string) {
+    if (!liveVersion || unhiding) return
+    setUnhiding(uid); setMsg(null)
+    try {
+      const res = await fetch('/api/owner/menu-variants', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: liveVersion.id, excludedUids: liveVersion.excludedUids.filter((u) => u !== uid) }),
+      })
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error)
+      setVersionsKey((k) => k + 1)
+      flash(T.unhidden(name))
+    } catch (e) {
+      setMsg(e instanceof Error && e.message ? e.message : T.unhideFailed)
+    } finally {
+      setUnhiding(null)
+    }
+  }
+
   const outOfStock = cats.flatMap((cat, ci) =>
     cat.items
       .map((item, ii) => ({ ci, ii, item }))
@@ -369,7 +413,7 @@ export default function MenuEditor() {
 
       {/* Which version customers see, and the happy-hour window. Both sit
           above the item list because they decide what the item list means. */}
-      <MenuVersionBar />
+      <MenuVersionBar onState={setVersions} reloadKey={versionsKey} />
       <HappyHourCard categories={cats} />
       {/* Whether the menu offers customers a cart at all. Here rather than on
           the dashboard because it is a menu decision, and the menu editor is
@@ -480,6 +524,7 @@ export default function MenuEditor() {
 
       {cats.map((cat, ci) => {
         const open = openCat === cat.id
+        const hiddenCount = cat.items.filter((i) => i.uid && hiddenLive.has(i.uid)).length
         return (
           <div key={cat.id} className="rise" style={{ ...card, animationDelay: `${Math.min(ci, 8) * 35}ms` }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -487,6 +532,7 @@ export default function MenuEditor() {
                 aria-label={T.icon} style={{ ...input, width: 46, textAlign: 'center', fontSize: '1.1rem' }} />
               <input value={cat.title?.he ?? ''} onChange={(e) => edit((d) => { d[ci].title = { ...d[ci].title, he: e.target.value } })}
                 aria-label={T.catTitle} placeholder={T.catTitle} style={{ ...input, flex: 1, fontWeight: 700 }} />
+              {hiddenCount > 0 && <span style={hiddenChip} title={liveName}>{T.catHidden(hiddenCount)}</span>}
               <button onClick={() => moveCat(ci, -1)} className="press" style={iconBtn} aria-label={T.moveUp}>↑</button>
               <button onClick={() => moveCat(ci, 1)} className="press" style={iconBtn} aria-label={T.moveDown}>↓</button>
               <button onClick={() => setOpenCat(open ? null : cat.id)} className="press" style={iconBtn}
@@ -501,6 +547,9 @@ export default function MenuEditor() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {cat.items.map((it, ii) => (
                     <ItemEditor key={ii} item={it} onChange={(patch) => edit((d) => { Object.assign(d[ci].items[ii], patch) })}
+                      hiddenIn={it.uid && hiddenLive.has(it.uid) ? liveName : null}
+                      unhiding={!!it.uid && unhiding === it.uid}
+                      onUnhide={() => { if (it.uid) void unhide(it.uid, it.he ?? '') }}
                       onArchive={() => archiveItem(ci, ii)} onUp={() => moveItem(ci, ii, -1)} onDown={() => moveItem(ci, ii, 1)} />
                   ))}
                 </div>
@@ -547,8 +596,10 @@ export default function MenuEditor() {
   )
 }
 
-function ItemEditor({ item, onChange, onArchive, onUp, onDown }: {
+function ItemEditor({ item, onChange, onArchive, onUp, onDown, hiddenIn, unhiding, onUnhide }: {
   item: MenuItem; onChange: (patch: Partial<MenuItem>) => void
+  /** Name of the live version when it hides this item, else null. */
+  hiddenIn: string | null; unhiding: boolean; onUnhide: () => void
   onArchive: () => void; onUp: () => void; onDown: () => void
 }) {
   const [open, setOpen] = useState(false)
@@ -600,7 +651,8 @@ function ItemEditor({ item, onChange, onArchive, onUp, onDown }: {
   return (
     <div style={{ border: '1px solid var(--line)', borderRadius: 12, padding: 10, background: 'var(--bg-elev-2)' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input value={item.he ?? ''} onChange={(e) => onChange({ he: e.target.value })} aria-label={T.name} placeholder={T.name} style={{ ...input, flex: 1 }} />
+        <input value={item.he ?? ''} onChange={(e) => onChange({ he: e.target.value })} aria-label={T.name} placeholder={T.name} style={{ ...input, flex: 1, minWidth: 0, opacity: hiddenIn ? 0.6 : 1 }} />
+        {hiddenIn && <span style={hiddenChip} title={T.hiddenIn(hiddenIn)}>{T.hiddenChip}</span>}
         <input value={priceToInput(item.price)} onChange={(e) => onChange({ price: inputToPrice(e.target.value) })} aria-label={T.price} placeholder="₪" dir="ltr" style={{ ...input, width: 84 }} />
         <button onClick={onUp} className="press" style={iconBtn} aria-label={T.moveUp}>↑</button>
         <button onClick={onDown} className="press" style={iconBtn} aria-label={T.moveDown}>↓</button>
@@ -609,6 +661,13 @@ function ItemEditor({ item, onChange, onArchive, onUp, onDown }: {
       </div>
       {open && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+          {hiddenIn && (
+            <div role="note" style={hiddenNote}>
+              <span style={{ flex: 1, minWidth: 0 }}>{T.hiddenIn(hiddenIn)}</span>
+              <button type="button" onClick={onUnhide} aria-disabled={unhiding} aria-busy={unhiding} className="press"
+                style={{ ...restoreBtn, opacity: unhiding ? 0.6 : 1 }}>{unhiding ? T.unhiding : T.unhide}</button>
+            </div>
+          )}
           <LangRow label={T.name} value={item as Localized} onChange={(v) => onChange({ he: v.he, en: v.en, ar: v.ar })} skipHe />
           <LangRow label={T.note} value={item.note} onChange={(v) => onChange({ note: v })} />
           <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -704,3 +763,7 @@ const chk: CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, font
 // — the iOS-style Switch replaces every native checkbox in the owner surface.
 const chkBtn: CSSProperties = { ...chk, background: 'none', border: 'none', padding: 0, font: 'inherit' }
 const bar: CSSProperties = { position: 'fixed', left: 0, right: 0, bottom: 0, zIndex: 60, display: 'flex', alignItems: 'center', gap: 10, padding: '12px 16px calc(env(safe-area-inset-bottom) + 12px)', background: 'linear-gradient(to top, var(--bg) 60%, transparent)', maxWidth: 560, margin: '0 auto' }
+// Neutral blue-grey rather than the amber of sold-out/86: hidden-by-version is
+// a deliberate setting, not a stock problem, but it still has to be visible.
+const hiddenChip: CSSProperties = { flex: '0 0 auto', borderRadius: 999, padding: '3px 9px', fontSize: '0.72rem', fontWeight: 700, color: '#8fb4ff', background: 'rgba(120,160,255,0.12)', border: '1px solid rgba(120,160,255,0.3)', whiteSpace: 'nowrap' }
+const hiddenNote: CSSProperties = { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', borderRadius: 10, fontSize: '0.8rem', lineHeight: 1.5, color: 'var(--text-dim)', background: 'rgba(120,160,255,0.08)', border: '1px solid rgba(120,160,255,0.25)' }
