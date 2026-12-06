@@ -819,6 +819,13 @@ html[dir="ltr"] .menu-back svg { transform: scaleX(-1); }
 .menu-page .cat.open .item { opacity: 1; transform: none; }
 .menu-page .item:hover { border-color: var(--line-strong); background: var(--bg-elev-2); }
 .menu-page .item.sold { opacity: 0.5; }
+/* Sold out (2026-12-06, "show the אזל items greyed out"). The rule above never
+   applied once a category was open: `.cat.open .item { opacity: 1 }` is one
+   class heavier and won, so sold-out rows looked exactly like the rest. This
+   matches at (0,5,0). Greyscale drains the orange price and the add button
+   too, so the whole row reads as "not now" rather than just a faded name. */
+.menu-page .cat.open .item.sold { opacity: 0.55; filter: grayscale(1); background: transparent; border-style: dashed; }
+.menu-page .item.sold .item-name { color: var(--text-dim); }
 
 /* Desktop-only mouse feedback: a warmer, more visible highlight than the
    touch-safe default above, plus a slight lift. Gated on (hover: hover) AND

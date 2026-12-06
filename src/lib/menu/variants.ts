@@ -327,14 +327,27 @@ function discountPrice(
  * own ordering still decides within each group; display-only, the saved menu
  * is never reordered.
  */
-export function orderForDisplay<T extends Pick<MenuItem, 'available' | 'badges' | 'badge'>>(items: T[]): T[] {
-  const rank = (it: T) => {
-    if (it.available === false) return 2
-    const b = it.badges ?? (it.badge ? [it.badge] : [])
-    return b.includes('mustTry') || b.includes('new') ? 0 : 1
-  }
+type Rankable = Pick<MenuItem, 'available' | 'badges' | 'badge'>
+
+/** 0 = must-try / new, 1 = everything else, 2 = sold out. */
+export function displayRank(it: Rankable): number {
+  if (it.available === false) return 2
+  const b = it.badges ?? (it.badge ? [it.badge] : [])
+  return b.includes('mustTry') || b.includes('new') ? 0 : 1
+}
+
+/** Indexes into `items`, in display order — for callers that must keep
+ *  editing by the item's real position. */
+export function displayIndexes(items: Rankable[]): number[] {
   return items
-    .map((it, i) => ({ it, i, r: rank(it) }))
+    .map((it, i) => ({ i, r: displayRank(it) }))
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .map(({ i }) => i)
+}
+
+export function orderForDisplay<T extends Rankable>(items: T[]): T[] {
+  return items
+    .map((it, i) => ({ it, i, r: displayRank(it) }))
     .sort((a, b) => a.r - b.r || a.i - b.i)
     .map(({ it }) => it)
 }

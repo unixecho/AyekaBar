@@ -1,10 +1,11 @@
 'use client'
 
-import { useCallback, useEffect, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
 import { MENU_SLUG, loc, type MenuCategory, type MenuItem, type MenuOptionGroup, type Localized } from '@/lib/menu/types'
-import { mintUid, resolveVariant, type MenuVariant } from '@/lib/menu/variants'
+import { displayIndexes, displayRank, mintUid, resolveVariant, type MenuVariant } from '@/lib/menu/variants'
+import { glideIn, glideOut, useGlideReorder } from '@/lib/useGlide'
 import { entryName, firstText, type ArchiveEntry } from '@/lib/menu/archive'
 import ConfirmSheet, { type ConfirmRequest } from '@/components/ConfirmSheet'
 import ModalPortal from '@/components/ModalPortal'
@@ -153,6 +154,14 @@ export default function MenuEditor() {
   const [versions, setVersions] = useState<VersionState | null>(null)
   const [versionsKey, setVersionsKey] = useState(0)
   const [unhiding, setUnhiding] = useState<string | null>(null)
+  // Rows to glide in on their first paint: just added, or back from 86.
+  const justAdded = useRef(new Set<string>())
+  const catListRef = useRef<HTMLDivElement>(null)
+  useGlideReorder(catListRef)
+  /** Ref callback for a row: plays the entrance once if it was just added. */
+  const enterRef = (key: string) => (el: HTMLElement | null) => {
+    if (el && justAdded.current.delete(key)) glideIn(el)
+  }
 
   const loadEntries = useCallback(async () => {
     try {
@@ -261,13 +270,36 @@ export default function MenuEditor() {
   }
 
   // category ops
-  const addCat = () => edit((d) => { d.push({ id: 'cat-' + Date.now().toString(36), icon: '🍽️', title: { he: 'קטגוריה חדשה' }, items: [] }) })
+  const addCat = () => {
+    const id = 'cat-' + Date.now().toString(36)
+    justAdded.current.add(catKey(id))
+    edit((d) => { d.push({ id, icon: '🍽️', title: { he: 'קטגוריה חדשה' }, items: [] }) })
+    setOpenCat(id)
+    // Bring it into view once it exists, so the glide is actually seen.
+    requestAnimationFrame(() => document.querySelector(`[data-glide="${catKey(id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
+  }
   const moveCat = (ci: number, dir: -1 | 1) => edit((d) => { const j = ci + dir; if (j < 0 || j >= d.length) return;[d[ci], d[j]] = [d[j], d[ci]] })
   // item ops. A new item gets its uid here rather than waiting for the version
   // bar to mint one on its next load: 86 addresses items by uid, and an item
   // that has one from birth never needs the by-position fallback.
-  const addItem = (ci: number) => edit((d) => { d[ci].items.push({ uid: mintUid(), he: 'פריט חדש', price: null }) })
-  const moveItem = (ci: number, ii: number, dir: -1 | 1) => edit((d) => { const j = ii + dir; const it = d[ci].items; if (j < 0 || j >= it.length) return;[it[ii], it[j]] = [it[j], it[ii]] })
+  const addItem = (ci: number) => {
+    const uid = mintUid()
+    justAdded.current.add(uid)
+    edit((d) => { d[ci].items.push({ uid, he: 'פריט חדש', price: null }) })
+  }
+  // The list is shown in display order (must-try/new first, sold out last —
+  // the same order customers see), so ↑/↓ swap with the neighbour ON SCREEN,
+  // and only within the same group: moving a plain item above a must-try
+  // would be undone by the sort on the very next paint.
+  const moveItem = (ci: number, ii: number, dir: -1 | 1) => edit((d) => {
+    const items = d[ci].items
+    const shown = displayIndexes(items)
+    const p = shown.indexOf(ii); const q = p + dir
+    if (p < 0 || q < 0 || q >= shown.length) return
+    const jj = shown[q]
+    if (displayRank(items[ii]) !== displayRank(items[jj])) return
+    ;[items[ii], items[jj]] = [items[jj], items[ii]]
+  })
   const restoreItem = (ci: number, ii: number) => { edit((d) => { d[ci].items[ii].available = undefined }); setStockJustRestored(true) }
 
   // ---- 86 ---------------------------------------------------------------
@@ -291,22 +323,23 @@ export default function MenuEditor() {
   /** Take something off the menu, or bring it back. Anything unsaved is saved
    *  first: the server works on the SAVED draft and hands it back, and swapping
    *  that in over unsaved edits would silently throw them away. */
-  async function change86(body: Record<string, unknown>, doneText: string) {
-    if (busy86) return
+  async function change86(body: Record<string, unknown>, doneText: string): Promise<boolean> {
+    if (busy86) return false
     setBusy86(true); setMsg(null)
     try {
-      if (dirty && !(await save(false))) { setMsg(T.actionFailed); return }
+      if (dirty && !(await save(false))) { setMsg(T.actionFailed); return false }
       const { ok, reply } = await post86(body)
       if (!ok) {
         setMsg(reply.error ?? T.actionFailed)
         // The list may have changed even though the menu didn't.
         void loadEntries()
-        return
+        return false
       }
       if (reply.categories) setCats(reply.categories)
       if (reply.entries) setEntries(reply.entries)
       if (reply.publishedAt) setPublishedAt(reply.publishedAt)
       flash(doneText)
+      return true
     } finally {
       setBusy86(false)
     }
@@ -318,7 +351,14 @@ export default function MenuEditor() {
     const name = firstText(item)
     setConfirmReq({
       title: T.archiveItemTitle(name), body: T.archiveItemBody, confirmLabel: T.archiveConfirm, tone: 'calm',
-      onConfirm: () => { void change86({ action: 'archive', kind: 'item', categoryId: cat.id, uid: item.uid, index: ii }, T.archivedMsg(name)) },
+      onConfirm: () => {
+        void (async () => {
+          if (busy86) return
+          // Glide it off first, then ask the server; put it back if refused.
+          const undo = await glideOut(glideEl(itemKey(item, ii)))
+          if (!(await change86({ action: 'archive', kind: 'item', categoryId: cat.id, uid: item.uid, index: ii }, T.archivedMsg(name)))) undo()
+        })()
+      },
     })
   }
 
@@ -328,11 +368,21 @@ export default function MenuEditor() {
     const name = firstText(cat.title)
     setConfirmReq({
       title: T.archiveCatTitle(name), body: T.archiveCatBody(cat.items?.length ?? 0), confirmLabel: T.archiveConfirm, tone: 'calm',
-      onConfirm: () => { void change86({ action: 'archive', kind: 'category', categoryId: cat.id }, T.archivedMsg(name)) },
+      onConfirm: () => {
+        void (async () => {
+          if (busy86) return
+          const undo = await glideOut(glideEl(catKey(cat.id)), 16)
+          if (!(await change86({ action: 'archive', kind: 'category', categoryId: cat.id }, T.archivedMsg(name)))) undo()
+        })()
+      },
     })
   }
 
-  const bringBack = (e: ArchiveEntry) => { void change86({ action: 'restore', entryId: e.id }, T.restoredMsg(entryName(e))) }
+  const bringBack = (e: ArchiveEntry) => {
+    const key = e.kind === 'item' ? e.item.uid : catKey(e.category.id)
+    if (key) justAdded.current.add(key)
+    void change86({ action: 'restore', entryId: e.id }, T.restoredMsg(entryName(e)))
+  }
 
   const purgeEntry = (e: ArchiveEntry) => setConfirmReq({
     title: T.purgeTitle(entryName(e)), body: T.purgeBody, confirmLabel: T.purge,
@@ -522,11 +572,12 @@ export default function MenuEditor() {
 
       {cats.length === 0 && <p style={{ color: 'var(--text-faint)', textAlign: 'center', padding: '10px 0' }}>{T.empty}</p>}
 
+      <div ref={catListRef} style={{ display: 'flex', flexDirection: 'column', gap: 16, position: 'relative' }}>
       {cats.map((cat, ci) => {
         const open = openCat === cat.id
         const hiddenCount = cat.items.filter((i) => i.uid && hiddenLive.has(i.uid)).length
         return (
-          <div key={cat.id} className="rise" style={{ ...card, animationDelay: `${Math.min(ci, 8) * 35}ms` }}>
+          <div key={cat.id} data-glide={catKey(cat.id)} ref={enterRef(catKey(cat.id))} className="rise" style={{ ...card, position: 'relative', animationDelay: `${Math.min(ci, 8) * 35}ms` }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <input value={cat.icon ?? ''} onChange={(e) => edit((d) => { d[ci].icon = e.target.value })}
                 aria-label={T.icon} style={{ ...input, width: 46, textAlign: 'center', fontSize: '1.1rem' }} />
@@ -544,15 +595,17 @@ export default function MenuEditor() {
                 <LangRow label={T.catTitle} value={cat.title} onChange={(v) => edit((d) => { d[ci].title = v })} skipHe />
                 <LangRow label={T.catNote} value={cat.note} onChange={(v) => edit((d) => { d[ci].note = v })} />
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {cat.items.map((it, ii) => (
-                    <ItemEditor key={ii} item={it} onChange={(patch) => edit((d) => { Object.assign(d[ci].items[ii], patch) })}
+                <GlideList>
+                  {displayIndexes(cat.items).map((ii) => { const it = cat.items[ii]; const key = itemKey(it, ii); return (
+                    <div key={key} data-glide={key} ref={enterRef(key)} style={{ position: 'relative', borderRadius: 12 }}>
+                    <ItemEditor item={it} onChange={(patch) => edit((d) => { Object.assign(d[ci].items[ii], patch) })}
                       hiddenIn={it.uid && hiddenLive.has(it.uid) ? liveName : null}
                       unhiding={!!it.uid && unhiding === it.uid}
                       onUnhide={() => { if (it.uid) void unhide(it.uid, it.he ?? '') }}
                       onArchive={() => archiveItem(ci, ii)} onUp={() => moveItem(ci, ii, -1)} onDown={() => moveItem(ci, ii, 1)} />
-                  ))}
-                </div>
+                    </div>
+                  ) })}
+                </GlideList>
 
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button onClick={() => addItem(ci)} className="press" style={ghost}>{T.addItem}</button>
@@ -563,6 +616,8 @@ export default function MenuEditor() {
           </div>
         )
       })}
+
+      </div>
 
       <button onClick={addCat} className="press" style={{ ...ghost, alignSelf: 'flex-start' }}>{T.addCat}</button>
 
@@ -594,6 +649,22 @@ export default function MenuEditor() {
       <ConfirmSheet request={confirmReq} onClose={() => setConfirmReq(null)} />
     </div>
   )
+}
+
+// ---- glide helpers ---------------------------------------------------------
+
+const catKey = (id: string) => `cat:${id}`
+/** uid where there is one; position only for an item that predates uids. */
+const itemKey = (it: MenuItem, ii: number) => it.uid ?? `i${ii}`
+const glideEl = (key: string) =>
+  document.querySelector<HTMLElement>(`[data-glide="${CSS.escape(key)}"]`)
+
+/** A category's item column; its rows glide when the order changes (an item
+ *  marked sold out sinking to the bottom, a must-try rising to the top). */
+function GlideList({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useGlideReorder(ref)
+  return <div ref={ref} style={{ display: 'flex', flexDirection: 'column', gap: 8, position: 'relative' }}>{children}</div>
 }
 
 function ItemEditor({ item, onChange, onArchive, onUp, onDown, hiddenIn, unhiding, onUnhide }: {
@@ -651,7 +722,7 @@ function ItemEditor({ item, onChange, onArchive, onUp, onDown, hiddenIn, unhidin
   return (
     <div style={{ border: '1px solid var(--line)', borderRadius: 12, padding: 10, background: 'var(--bg-elev-2)' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <input value={item.he ?? ''} onChange={(e) => onChange({ he: e.target.value })} aria-label={T.name} placeholder={T.name} style={{ ...input, flex: 1, minWidth: 0, opacity: hiddenIn ? 0.6 : 1 }} />
+        <input value={item.he ?? ''} onChange={(e) => onChange({ he: e.target.value })} aria-label={T.name} placeholder={T.name} style={{ ...input, flex: 1, minWidth: 0, opacity: hiddenIn || item.available === false ? 0.55 : 1, textDecoration: item.available === false ? 'line-through' : undefined }} />
         {hiddenIn && <span style={hiddenChip} title={T.hiddenIn(hiddenIn)}>{T.hiddenChip}</span>}
         <input value={priceToInput(item.price)} onChange={(e) => onChange({ price: inputToPrice(e.target.value) })} aria-label={T.price} placeholder="₪" dir="ltr" style={{ ...input, width: 84 }} />
         <button onClick={onUp} className="press" style={iconBtn} aria-label={T.moveUp}>↑</button>
