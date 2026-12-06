@@ -7,7 +7,7 @@ import {
   type Lang, type MenuData, type MenuCategory, type MenuItem,
 } from '@/lib/menu/types'
 import { fetchMenuClient, fetchMenuStamp, fetchHappyHour } from '@/lib/menu/client'
-import { applyHappyHour, isHappyHourActive, type HappyHour, type DiscountedItem } from '@/lib/menu/variants'
+import { applyHappyHour, isHappyHourActive, orderForDisplay, type HappyHour, type DiscountedItem } from '@/lib/menu/variants'
 import LanguageSwitch from '@/components/LanguageSwitch'
 import { resolveLanguage } from '@/lib/settings/languages'
 import CartProvider, { type CartActionAvailability } from '@/components/cart/CartProvider'
@@ -381,7 +381,8 @@ function CategorySection({
             {/* Test the RESOLVED string, not the object: a note of `{}` or
                 `{he: ''}` is truthy and rendered an empty bordered box. */}
             {loc(cat.note, lang) && <div className="cat-note">{loc(cat.note, lang)}</div>}
-            {cat.items.map((it, i) => (
+            {/* Must-try / new first, sold out last — see orderForDisplay. */}
+            {orderForDisplay(cat.items).map((it, i) => (
               // Keyed by uid where there is one: a menu republished mid-visit
               // reorders items, and an index key would then hand a row's
               // React state (an open choice sheet, say) to a different drink.

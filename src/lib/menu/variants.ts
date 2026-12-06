@@ -316,3 +316,25 @@ function discountPrice(
   const n = Number(price)
   return Number.isFinite(n) ? String(Math.round(n * factor)) : null
 }
+
+// ------------------------------------------------------------ display order
+
+/**
+ * The order customers see items in within a category (2026-12-06):
+ * "חובה לטעום" and "חדש" float to the top, "אזל" sinks to the bottom, and
+ * everything else keeps the owner's order. Sold out wins over a badge — a
+ * must-try that can't be ordered shouldn't sit first. Stable, so the owner's
+ * own ordering still decides within each group; display-only, the saved menu
+ * is never reordered.
+ */
+export function orderForDisplay<T extends Pick<MenuItem, 'available' | 'badges' | 'badge'>>(items: T[]): T[] {
+  const rank = (it: T) => {
+    if (it.available === false) return 2
+    const b = it.badges ?? (it.badge ? [it.badge] : [])
+    return b.includes('mustTry') || b.includes('new') ? 0 : 1
+  }
+  return items
+    .map((it, i) => ({ it, i, r: rank(it) }))
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .map(({ it }) => it)
+}
